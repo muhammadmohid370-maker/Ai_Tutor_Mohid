@@ -1,0 +1,217 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Urdu English AI Teacher</title>
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;min-height:100vh;display:grid;place-items:center;
+  font-family:Arial,sans-serif;color:white;
+  background:linear-gradient(135deg,#10172a,#243b64);
+}
+.card{
+  width:min(440px,92%);padding:32px;text-align:center;
+  border:1px solid #ffffff30;border-radius:24px;
+  background:#ffffff12;box-shadow:0 20px 60px #0005;
+}
+.logo{font-size:55px}
+h1{margin:12px 0 8px}
+p{color:#cbd5e1;line-height:1.5}
+.status{margin:24px 0;padding:13px;border-radius:12px;background:#ffffff12}
+button{
+  width:100%;padding:15px;margin-top:12px;border:0;
+  border-radius:12px;font-size:16px;font-weight:bold;cursor:pointer;
+}
+#start{background:#20c997;color:#062b25}
+#end{background:#ef476f;color:white}
+button:disabled{opacity:.45;cursor:not-allowed}
+small{display:block;margin-top:22px;color:#aab7cc}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">🎓</div>
+  <h1>English Voice Teacher</h1>
+  <p>Learn English naturally with your Urdu-English AI teacher.</p>
+  <div class="status" id="status">Ready to start your lesson</div>
+  <button id="start">☎ Start Call</button>
+  <button id="end" disabled>End Call</button>
+  <small>Beginner English • Urdu explanations • Speaking practice</small>
+</div>
+
+<script>
+const statusText = document.getElementById("status");
+const startButton = document.getElementById("start");
+const endButton = document.getElementById("end");
+
+let socket, stream, audioContext, processor, source;
+let nextPlayTime = 0;
+let playingNodes = [];
+
+function stopCall() {
+  if (socket) socket.close();
+  if (processor) processor.disconnect();
+  if (source) source.disconnect();
+  if (stream) stream.getTracks().forEach(track => track.stop());
+
+  playingNodes.forEach(node => {
+    try { node.stop(); } catch {}
+  });
+  playingNodes = [];
+
+  if (audioContext) audioContext.close();
+
+  socket = stream = audioContext = processor = source = null;
+  startButton.disabled = false;
+  endButton.disabled = true;
+  statusText.textContent = "Call ended";
+}
+
+function downsample(buffer, inputRate, outputRate) {
+  if (inputRate === outputRate) return buffer;
+
+  const ratio = inputRate / outputRate;
+  const length = Math.floor(buffer.length / ratio);
+  const result = new Float32Array(length);
+
+  for (let i = 0; i < length; i++) {
+    result[i] = buffer[Math.floor(i * ratio)];
+  }
+  return result;
+}
+
+async function startCall() {
+  try {
+    startButton.disabled = true;
+    statusText.textContent = "Connecting to teacher...";
+
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true
+      }
+    });
+
+    socket = new WebSocket(
+      `ws://${window.location.host}/ws`
+    );
+
+    socket.binaryType = "arraybuffer";
+
+    await new Promise((resolve, reject) => {
+      socket.onopen = resolve;
+      socket.onerror = () => reject(new Error("WebSocket connection failed"));
+    });
+
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("Gemini connection timed out")), 15000
+      );
+
+      socket.onmessage = event => {
+        if (typeof event.data === "string") {
+          const message = JSON.parse(event.data);
+          if (message.type === "ready") {
+            clearTimeout(timeout);
+            resolve();
+          }
+          if (message.type === "error") {
+            clearTimeout(timeout);
+            reject(new Error(message.message));
+          }
+        }
+      };
+    });
+
+    audioContext = new AudioContext({ sampleRate: 16000 });
+    await audioContext.resume();
+
+    source = audioContext.createMediaStreamSource(stream);
+    processor = audioContext.createScriptProcessor(4096, 1, 1);
+
+    processor.onaudioprocess = event => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+
+      const input = event.inputBuffer.getChannelData(0);
+      const samples = downsample(
+        input, audioContext.sampleRate, 16000
+      );
+
+      const pcm = new Int16Array(samples.length);
+
+      for (let i = 0; i < samples.length; i++) {
+        const value = Math.max(-1, Math.min(1, samples[i]));
+        pcm[i] = value < 0 ? value * 32768 : value * 32767;
+      }
+
+      socket.send(pcm.buffer);
+    };
+
+    source.connect(processor);
+    processor.connect(audioContext.destination);
+
+    socket.onmessage = async event => {
+      if (typeof event.data === "string") {
+        const message = JSON.parse(event.data);
+
+        if (message.type === "interrupted") {
+          playingNodes.forEach(node => {
+            try { node.stop(); } catch {}
+          });
+          playingNodes = [];
+          nextPlayTime = audioContext.currentTime;
+        }
+        if (message.type === "error") {
+          statusText.textContent = message.message;
+        }
+        return;
+      }
+
+      // Gemini audio output: 16-bit PCM at 24 kHz
+      const bytes = new Int16Array(event.data);
+      const audioBuffer = audioContext.createBuffer(
+        1, bytes.length, 24000
+      );
+      const channel = audioBuffer.getChannelData(0);
+
+      for (let i = 0; i < bytes.length; i++) {
+        channel[i] = bytes[i] / 32768;
+      }
+
+      const player = audioContext.createBufferSource();
+      player.buffer = audioBuffer;
+      player.connect(audioContext.destination);
+
+      const playAt = Math.max(nextPlayTime, audioContext.currentTime);
+      player.start(playAt);
+      nextPlayTime = playAt + audioBuffer.duration;
+
+      playingNodes.push(player);
+      player.onended = () => {
+        playingNodes = playingNodes.filter(node => node !== player);
+      };
+    };
+
+    socket.onclose = () => {
+      if (audioContext) stopCall();
+    };
+
+    statusText.textContent = "Connected! Speak in Urdu or English.";
+    endButton.disabled = false;
+
+  } catch (error) {
+    console.error(error);
+    statusText.textContent = "Connection error: " + error.message;
+    stopCall();
+  }
+}
+
+startButton.onclick = startCall;
+endButton.onclick = stopCall;
+</script>
+</body>
+</html>
