@@ -1,4 +1,5 @@
-fastapi
-uvicorn[standard]
+streamlit
 google-genai
 python-dotenv
+SpeechRecognition
+gTTS
