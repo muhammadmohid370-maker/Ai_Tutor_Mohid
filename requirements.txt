@@ -1,7 +1,4 @@
-streamlit
-groq
+fastapi
+uvicorn[standard]
 google-genai
 python-dotenv
-SpeechRecognition
-pyttsx3
-pyaudio
